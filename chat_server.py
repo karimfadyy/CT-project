@@ -1,35 +1,49 @@
 """
-server.py  --  PHASE 2
-Multi-client TCP server with LOGIN / LOGOUT / USERS.
+server.py  --  PHASES 3 + 4 + 5
+Multi-client TCP server with:
+  Phase 3: command parser, LIST_FILES, RUN (allow-list of safe commands)
+  Phase 4: chunked file UPLOAD / DOWNLOAD
+  Phase 5: SHA-256 integrity verification (a transfer succeeds ONLY if hashes match)
 
-What's new compared to Phase 1:
-  * A new Thread is started for every client, so one client never blocks the others.
-  * A shared dictionary of online users, protected by a Lock.
-  * Commands are refused until the client has logged in.
-  * Duplicate usernames are rejected.
+Protocol summary (every text message ends with '\\n'):
+  LOGIN|name                       -> OK|Welcome name   /  ERROR|reason
+  USERS                            -> OK|a,b,c
+  LIST_FILES                       -> OK|file1:size;file2:size
+  RUN|TIME / HOSTNAME / SERVER_INFO / LIST_FILES -> OK|output  /  ERROR|reason
+  UPLOAD|name|size|sha256          -> OK|READY, then client sends <size> bytes,
+                                      then server replies FILE_OK|name|hash  or  FILE_ERROR|name|expected|actual
+  DOWNLOAD|name                    -> FILE|name|size|sha256, then <size> bytes,
+                                      then client replies FILE_OK|.. or FILE_ERROR|.., server answers OK|..
+  LOGOUT                           -> OK|Bye
 """
+import os
+import platform
 import re
 import socket
 import threading
+import traceback
+import uuid
+from datetime import datetime
 
 import config
 import protocol
 
 # ---------------- Shared state ----------------
-# username (lower-case key) -> (display_name, connection)
-# Many threads read/write this dictionary, so EVERY access must hold users_lock.
+# username (lower-case key) -> (display_name, connection). Every access needs users_lock.
 online_users = {}
 users_lock = threading.Lock()
 
-# Allowed usernames: letters, digits, underscore, 1-20 characters
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_]{1,20}$")
+SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+
+def log(message):
+    """Single place for server messages. Phase 6 will turn this into real logging."""
+    print(f"{datetime.now():%H:%M:%S} {message}", flush=True)
 
 
 def get_local_ip():
-    """
-    Find this device's real LAN IP (the one other devices must type in the client).
-    A UDP 'connect' sends no packets; it only makes the OS pick the network interface.
-    """
+    """Find this device's real LAN IP (a UDP 'connect' sends no packets)."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("8.8.8.8", 80))
@@ -40,15 +54,28 @@ def get_local_ip():
         s.close()
 
 
+class Session:
+    """Everything one client thread needs: its socket, reader, address and username."""
+
+    def __init__(self, conn, addr):
+        self.conn = conn
+        self.reader = protocol.make_reader(conn)
+        self.tag = f"{addr[0]}:{addr[1]}"
+        self.username = None  # None = not logged in yet
+
+    @property
+    def who(self):
+        return self.username or self.tag
+
+    def send(self, *parts):
+        """Send one protocol message built from parts."""
+        protocol.send_msg(self.conn, protocol.build_msg(*parts))
+
+
 # ---------------- User management ----------------
 def register_user(username, conn):
-    """
-    Add username to the online list.
-    Returns True on success, False if the name is already taken.
-    The check and the insert happen inside ONE lock, so two clients
-    can't grab the same name at the same moment (no race condition).
-    """
-    key = username.lower()  # 'Ali' and 'ali' count as the same name
+    """Add username; False if taken. Check + insert are in ONE lock (no race condition)."""
+    key = username.lower()
     with users_lock:
         if key in online_users:
             return False
@@ -57,137 +84,301 @@ def register_user(username, conn):
 
 
 def unregister_user(username, conn):
-    """Remove the user, but only if the entry still belongs to THIS connection."""
+    """Remove the user, only if the entry still belongs to THIS connection."""
     if username is None:
         return
-    key = username.lower()
     with users_lock:
-        entry = online_users.get(key)
+        entry = online_users.get(username.lower())
         if entry and entry[1] is conn:
-            del online_users[key]
+            del online_users[username.lower()]
 
 
 def get_user_list():
-    """Return a sorted list of online usernames (copied while holding the lock)."""
     with users_lock:
-        return sorted(name for name, _conn in online_users.values())
+        return sorted(name for name, _c in online_users.values())
+
+
+# ---------------- File helpers ----------------
+def safe_filename(name):
+    """
+    Return a safe plain filename, or None if the name is not acceptable.
+    os.path.basename removes any folder part, so '../../secret.txt' becomes 'secret.txt'
+    (this blocks "path traversal" attacks).
+    """
+    if name is None:
+        return None
+    name = os.path.basename(name.replace("\\", "/")).strip()
+    if name in ("", ".", ".."):
+        return None
+    if config.DELIMITER in name or ";" in name or any(ord(c) < 32 for c in name):
+        return None  # would break our text protocol
+    if name.startswith(".") or name.endswith(".part"):
+        return None  # hidden/temporary files are reserved for the server
+    return name
+
+
+def list_server_files():
+    """Return [(filename, size_in_bytes)] for the files inside server_files/."""
+    result = []
+    for name in sorted(os.listdir(config.SERVER_FILES_DIR)):
+        path = os.path.join(config.SERVER_FILES_DIR, name)
+        if os.path.isfile(path) and safe_filename(name) == name:
+            result.append((name, os.path.getsize(path)))
+    return result
+
+
+def remove_quietly(path):
+    """Delete a file if it exists; never raise."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+# ---------------- RUN allow-list (Phase 3) ----------------
+# SAFETY: the client can only pick a NAME from this dictionary. Each entry is a
+# Python function written by us. Client text is NEVER passed to os.system()
+# or subprocess, so this is NOT a remote shell.
+def run_time():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def run_hostname():
+    return socket.gethostname()
+
+
+def run_server_info():
+    return (f"OS: {platform.system()} {platform.release()}; "
+            f"Python {platform.python_version()}; "
+            f"Host: {socket.gethostname()}; IP: {get_local_ip()}; "
+            f"Online users: {len(get_user_list())}")
+
+
+def run_list_files():
+    files = [name for name, _size in list_server_files()]
+    return ", ".join(files) if files else "(no files)"
+
+
+RUN_COMMANDS = {
+    "TIME": run_time,
+    "HOSTNAME": run_hostname,
+    "SERVER_INFO": run_server_info,
+    "LIST_FILES": run_list_files,
+}
 
 
 # ---------------- Command handlers ----------------
-def handle_login(conn, args):
-    """
-    LOGIN|username
-    Returns the username on success, or None if login failed.
-    """
-    if len(args) != 1:
-        protocol.send_msg(conn, protocol.build_msg("ERROR", "Usage: LOGIN|username"))
-        return None
+# Every handler has the signature  handler(session, args)
 
+def cmd_users(session, args):
+    session.send("OK", ",".join(get_user_list()))
+
+
+def cmd_list_files(session, args):
+    files = list_server_files()
+    session.send("OK", ";".join(f"{name}:{size}" for name, size in files))
+
+
+def cmd_run(session, args):
+    if len(args) != 1 or not args[0].strip():
+        session.send("ERROR", "Usage: RUN|command  (allowed: " + ", ".join(sorted(RUN_COMMANDS)) + ")")
+        return
+    name = args[0].strip().upper()
+    func = RUN_COMMANDS.get(name)
+    if func is None:
+        log(f"[!] {session.who} requested unsupported command: {args[0]!r}")
+        session.send("ERROR", f"Unsupported command: {args[0]}  (allowed: "
+                     + ", ".join(sorted(RUN_COMMANDS)) + ")")
+        return
+    output = func()
+    log(f"[RUN] {session.who} ran {name}")
+    session.send("OK", output)  # goes only to THIS client
+
+
+def cmd_upload(session, args):
+    """UPLOAD|filename|size|sha256 -- the client sends a file to the server."""
+    # ----- 1. validate the request BEFORE accepting any bytes -----
+    if len(args) != 3:
+        session.send("ERROR", "Usage: UPLOAD|filename|size|sha256")
+        return
+    name = safe_filename(args[0])
+    if name is None:
+        session.send("ERROR", "Invalid filename")
+        return
+    try:
+        size = int(args[1])
+    except ValueError:
+        session.send("ERROR", "Size must be a number")
+        return
+    if size < 0 or size > config.MAX_FILE_SIZE:
+        session.send("ERROR", f"Size must be between 0 and {config.MAX_FILE_SIZE} bytes")
+        return
+    expected_hash = args[2].strip().lower()
+    if not SHA256_PATTERN.match(expected_hash):
+        session.send("ERROR", "Invalid SHA-256 (must be 64 hex characters)")
+        return
+
+    # ----- 2. tell the client to start sending the bytes -----
+    session.send("OK", "READY")
+    log(f"[UPLOAD] {session.who} -> {name} ({size} bytes) started")
+
+    # ----- 3. receive into a TEMP file; the real file is only touched on success -----
+    final_path = os.path.join(config.SERVER_FILES_DIR, name)
+    temp_path = os.path.join(config.SERVER_FILES_DIR, f".{uuid.uuid4().hex}.part")
+    try:
+        protocol.recv_file_bytes(session.reader, temp_path, size)
+        actual_hash = protocol.sha256_file(temp_path)  # hash of what we really received
+    except Exception:
+        remove_quietly(temp_path)
+        raise  # connection problem: the outer handler closes this client
+
+    # ----- 4. compare hashes -----
+    if actual_hash == expected_hash:
+        os.replace(temp_path, final_path)  # now (and only now) the file becomes visible
+        log(f"[UPLOAD] {name} OK  sha256={actual_hash}")
+        session.send("FILE_OK", name, actual_hash)
+    else:
+        remove_quietly(temp_path)  # corrupted data is never kept
+        log(f"[ERROR] UPLOAD {name} INTEGRITY ERROR expected={expected_hash} actual={actual_hash}")
+        session.send("FILE_ERROR", name, expected_hash, actual_hash)
+
+
+def cmd_download(session, args):
+    """DOWNLOAD|filename -- the server sends a file to the client."""
+    if len(args) != 1:
+        session.send("ERROR", "Usage: DOWNLOAD|filename")
+        return
+    name = safe_filename(args[0])
+    path = os.path.join(config.SERVER_FILES_DIR, name) if name else None
+    if path is None or not os.path.isfile(path):
+        log(f"[!] {session.who} requested missing file: {args[0]!r}")
+        session.send("ERROR", f"File not found: {args[0]}")
+        return
+
+    # Calculate the hash BEFORE sending and send it as metadata
+    size = os.path.getsize(path)
+    file_hash = protocol.sha256_file(path)
+    session.send("FILE", name, size, file_hash)
+    log(f"[DOWNLOAD] {session.who} <- {name} ({size} bytes) started")
+    protocol.send_file_bytes(session.conn, path)
+
+    # The client verifies the hash and reports the result
+    reply = protocol.recv_msg(session.reader)
+    if reply is None:
+        raise ConnectionError("Client disconnected before confirming the download")
+    status, rest = protocol.parse_msg(reply)
+    if status == "FILE_OK":
+        log(f"[DOWNLOAD] {name} verified OK by {session.who} sha256={file_hash}")
+        session.send("OK", "Download confirmed")
+    elif status == "FILE_ERROR":
+        log(f"[ERROR] DOWNLOAD {name} INTEGRITY ERROR reported by {session.who}")
+        session.send("OK", "Integrity error recorded")
+    else:
+        session.send("ERROR", "Expected FILE_OK or FILE_ERROR")
+
+
+def cmd_login(session, args):
+    """LOGIN|username"""
+    if session.username is not None:
+        session.send("ERROR", f"Already logged in as {session.username}")
+        return
+    if len(args) != 1:
+        session.send("ERROR", "Usage: LOGIN|username")
+        return
     username = args[0].strip()
     if not USERNAME_PATTERN.match(username):
-        protocol.send_msg(conn, protocol.build_msg(
-            "ERROR", "Invalid username (use 1-20 letters, digits or _)"))
-        return None
-
-    if not register_user(username, conn):
-        protocol.send_msg(conn, protocol.build_msg(
-            "ERROR", f"Username '{username}' is already taken"))
-        return None
-
-    protocol.send_msg(conn, protocol.build_msg("OK", f"Welcome {username}"))
-    return username
+        session.send("ERROR", "Invalid username (use 1-20 letters, digits or _)")
+        return
+    if not register_user(username, session.conn):
+        log(f"[!] {session.tag} login rejected: '{username}' already taken")
+        session.send("ERROR", f"Username '{username}' is already taken")
+        return
+    session.username = username
+    log(f"[*] {session.tag} logged in as '{username}'")
+    session.send("OK", f"Welcome {username}")
 
 
-def handle_users(conn):
-    """USERS -> OK|user1,user2,user3"""
-    users = get_user_list()
-    protocol.send_msg(conn, protocol.build_msg("OK", ",".join(users)))
+# Commands that need a logged-in user (command name -> handler)
+COMMANDS = {
+    "USERS": cmd_users,
+    "LIST_FILES": cmd_list_files,
+    "RUN": cmd_run,
+    "UPLOAD": cmd_upload,
+    "DOWNLOAD": cmd_download,
+}
 
 
 # ---------------- One thread per client ----------------
 def handle_client(conn, addr):
     """Runs in its own thread: serves ONE client until it leaves."""
-    tag = f"{addr[0]}:{addr[1]}"
-    print(f"[+] Client connected: {tag}")
-    reader = protocol.make_reader(conn)
-    username = None  # None means "not logged in yet"
-
+    session = Session(conn, addr)
+    log(f"[+] Client connected: {session.tag}")
     try:
         while True:
-            msg = protocol.recv_msg(reader)
-
+            msg = protocol.recv_msg(session.reader)
             if msg is None:  # client closed the connection or crashed
-                print(f"[-] {username or tag} disconnected")
+                log(f"[-] {session.who} disconnected")
                 break
 
             command, args = protocol.parse_msg(msg)
 
-            # --- LOGOUT works at any time ---
-            if command == "LOGOUT":
-                protocol.send_msg(conn, protocol.build_msg("OK", "Bye"))
-                print(f"[-] {username or tag} logged out")
+            if command == "LOGOUT":  # allowed at any time
+                session.send("OK", "Bye")
+                log(f"[-] {session.who} logged out")
                 break
 
-            # --- LOGIN ---
             if command == "LOGIN":
-                if username is not None:
-                    protocol.send_msg(conn, protocol.build_msg(
-                        "ERROR", f"Already logged in as {username}"))
-                else:
-                    username = handle_login(conn, args)
-                    if username:
-                        print(f"[*] {tag} logged in as '{username}'")
+                cmd_login(session, args)
                 continue
 
-            # --- Everything else needs a login first ---
-            if username is None:
-                protocol.send_msg(conn, protocol.build_msg(
-                    "ERROR", "Please login first: LOGIN|username"))
+            if session.username is None:  # everything else needs a login
+                session.send("ERROR", "Please login first: LOGIN|username")
                 continue
 
-            # --- Logged-in commands ---
-            if command == "USERS":
-                handle_users(conn)
-            else:
-                # Phase 3 will replace this with the full command parser
-                protocol.send_msg(conn, protocol.build_msg(
-                    "ERROR", f"Unknown command: {command}"))
+            handler = COMMANDS.get(command)
+            if handler is None:
+                log(f"[!] {session.who} sent unknown command: {msg!r}")
+                session.send("ERROR", f"Unknown command: {command or '(empty)'}")
+                continue
 
-    except (ConnectionResetError, BrokenPipeError, OSError) as e:
-        # Client died suddenly: report it, but keep the SERVER alive
-        print(f"[!] Connection error with {username or tag}: {e}")
+            handler(session, args)
+
+    except OSError as e:  # includes ConnectionResetError / BrokenPipeError / ConnectionError
+        log(f"[!] Connection error with {session.who}: {e}")
+    except Exception:
+        # A bug must never kill the whole server: log it and drop only this client
+        log(f"[!] Unexpected error with {session.who}:\n{traceback.format_exc()}")
     finally:
-        # Always clean up, whatever happened
-        unregister_user(username, conn)
-        reader.close()
+        unregister_user(session.username, conn)
+        session.reader.close()
         conn.close()
 
 
 # ---------------- Server main loop ----------------
 def start_server():
     """Create the listening socket and start a thread for every new client."""
+    os.makedirs(config.SERVER_FILES_DIR, exist_ok=True)  # make sure the folder exists
+
     server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server_socket.bind((config.HOST, config.PORT))
     server_socket.listen()
 
-    print(f"Server listening on {get_local_ip()}:{config.PORT}")
+    log(f"Server listening on {get_local_ip()}:{config.PORT}")
+    log(f"Sharing files from: {config.SERVER_FILES_DIR}")
+    if config.SIMULATE_CORRUPTION:
+        log("WARNING: SIMULATE_CORRUPTION is ON (testing mode)")
     print("Press Ctrl+C to stop.\n")
 
     try:
         while True:
             conn, addr = server_socket.accept()
-            # daemon=True: these threads won't keep the program alive after Ctrl+C
-            t = threading.Thread(target=handle_client, args=(conn, addr), daemon=True)
-            t.start()
-            # accept() runs again immediately -> the next client is NOT blocked
+            threading.Thread(target=handle_client, args=(conn, addr), daemon=True).start()
     except KeyboardInterrupt:
-        print("\nServer stopped by user.")
+        log("Server stopped by user.")
     finally:
         server_socket.close()
 
-def karim():
-    pass
 
 if __name__ == "__main__":
     start_server()
