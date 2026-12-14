@@ -1,5 +1,5 @@
 """
-client.py  --  PHASES 3 + 4 + 5
+client.py  --  FINAL VERSION (phases 1-5)
 Command-line client. Friendly commands are translated into protocol messages.
 
   help                 show the commands
