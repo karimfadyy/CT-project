@@ -1,9 +1,10 @@
 """
-server.py  --  PHASES 3 + 4 + 5
+server.py  --  FINAL VERSION (phases 1-6)
 Multi-client TCP server with:
   Phase 3: command parser, LIST_FILES, RUN (allow-list of safe commands)
   Phase 4: chunked file UPLOAD / DOWNLOAD
   Phase 5: SHA-256 integrity verification (a transfer succeeds ONLY if hashes match)
+  Phase 6: logging to server.log + console
 
 Protocol summary (every text message ends with '\\n'):
   LOGIN|name                       -> OK|Welcome name   /  ERROR|reason
@@ -16,6 +17,7 @@ Protocol summary (every text message ends with '\\n'):
                                       then client replies FILE_OK|.. or FILE_ERROR|.., server answers OK|..
   LOGOUT                           -> OK|Bye
 """
+import logging
 import os
 import platform
 import re
@@ -37,9 +39,27 @@ USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_]{1,20}$")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
-def log(message):
-    """Single place for server messages. Phase 6 will turn this into real logging."""
-    print(f"{datetime.now():%H:%M:%S} {message}", flush=True)
+logger = logging.getLogger("server")
+
+
+def setup_logging():
+    """
+    Send log records to BOTH the console and server.log.
+    Format:  2026-12-11 20:16:30 | INFO    | message
+    logging is thread-safe, so all client threads can write to the same file.
+    """
+    formatter = logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s",
+                                  datefmt="%Y-%m-%d %H:%M:%S")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()  # avoid duplicate lines if called twice
+
+    file_handler = logging.FileHandler(config.LOG_FILE, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+
+    logger.addHandler(file_handler)
+    logger.addHandler(console_handler)
 
 
 def get_local_ip():
@@ -186,12 +206,12 @@ def cmd_run(session, args):
     name = args[0].strip().upper()
     func = RUN_COMMANDS.get(name)
     if func is None:
-        log(f"[!] {session.who} requested unsupported command: {args[0]!r}")
+        logger.warning(f"[RUN] {session.who} requested unsupported command: {args[0]!r}")
         session.send("ERROR", f"Unsupported command: {args[0]}  (allowed: "
                      + ", ".join(sorted(RUN_COMMANDS)) + ")")
         return
     output = func()
-    log(f"[RUN] {session.who} ran {name}")
+    logger.info(f"[RUN] {session.who} ran {name}")
     session.send("OK", output)  # goes only to THIS client
 
 
@@ -220,7 +240,7 @@ def cmd_upload(session, args):
 
     # ----- 2. tell the client to start sending the bytes -----
     session.send("OK", "READY")
-    log(f"[UPLOAD] {session.who} -> {name} ({size} bytes) started")
+    logger.info(f"[UPLOAD] {session.who} -> {name} ({size} bytes) started")
 
     # ----- 3. receive into a TEMP file; the real file is only touched on success -----
     final_path = os.path.join(config.SERVER_FILES_DIR, name)
@@ -235,11 +255,11 @@ def cmd_upload(session, args):
     # ----- 4. compare hashes -----
     if actual_hash == expected_hash:
         os.replace(temp_path, final_path)  # now (and only now) the file becomes visible
-        log(f"[UPLOAD] {name} OK  sha256={actual_hash}")
+        logger.info(f"[UPLOAD] {name} OK  sha256={actual_hash}")
         session.send("FILE_OK", name, actual_hash)
     else:
         remove_quietly(temp_path)  # corrupted data is never kept
-        log(f"[ERROR] UPLOAD {name} INTEGRITY ERROR expected={expected_hash} actual={actual_hash}")
+        logger.error(f"[UPLOAD] {name} INTEGRITY ERROR expected={expected_hash} actual={actual_hash}")
         session.send("FILE_ERROR", name, expected_hash, actual_hash)
 
 
@@ -251,7 +271,7 @@ def cmd_download(session, args):
     name = safe_filename(args[0])
     path = os.path.join(config.SERVER_FILES_DIR, name) if name else None
     if path is None or not os.path.isfile(path):
-        log(f"[!] {session.who} requested missing file: {args[0]!r}")
+        logger.warning(f"[DOWNLOAD] {session.who} requested missing file: {args[0]!r}")
         session.send("ERROR", f"File not found: {args[0]}")
         return
 
@@ -259,7 +279,7 @@ def cmd_download(session, args):
     size = os.path.getsize(path)
     file_hash = protocol.sha256_file(path)
     session.send("FILE", name, size, file_hash)
-    log(f"[DOWNLOAD] {session.who} <- {name} ({size} bytes) started")
+    logger.info(f"[DOWNLOAD] {session.who} <- {name} ({size} bytes) started")
     protocol.send_file_bytes(session.conn, path)
 
     # The client verifies the hash and reports the result
@@ -268,10 +288,10 @@ def cmd_download(session, args):
         raise ConnectionError("Client disconnected before confirming the download")
     status, rest = protocol.parse_msg(reply)
     if status == "FILE_OK":
-        log(f"[DOWNLOAD] {name} verified OK by {session.who} sha256={file_hash}")
+        logger.info(f"[DOWNLOAD] {name} verified OK by {session.who} sha256={file_hash}")
         session.send("OK", "Download confirmed")
     elif status == "FILE_ERROR":
-        log(f"[ERROR] DOWNLOAD {name} INTEGRITY ERROR reported by {session.who}")
+        logger.error(f"[DOWNLOAD] {name} INTEGRITY ERROR reported by {session.who}")
         session.send("OK", "Integrity error recorded")
     else:
         session.send("ERROR", "Expected FILE_OK or FILE_ERROR")
@@ -290,11 +310,11 @@ def cmd_login(session, args):
         session.send("ERROR", "Invalid username (use 1-20 letters, digits or _)")
         return
     if not register_user(username, session.conn):
-        log(f"[!] {session.tag} login rejected: '{username}' already taken")
+        logger.warning(f"[LOGIN] {session.tag} rejected: '{username}' already taken")
         session.send("ERROR", f"Username '{username}' is already taken")
         return
     session.username = username
-    log(f"[*] {session.tag} logged in as '{username}'")
+    logger.info(f"[LOGIN] {session.tag} logged in as '{username}'")
     session.send("OK", f"Welcome {username}")
 
 
@@ -312,19 +332,19 @@ COMMANDS = {
 def handle_client(conn, addr):
     """Runs in its own thread: serves ONE client until it leaves."""
     session = Session(conn, addr)
-    log(f"[+] Client connected: {session.tag}")
+    logger.info(f"[CONNECT] client connected: {session.tag}")
     try:
         while True:
             msg = protocol.recv_msg(session.reader)
             if msg is None:  # client closed the connection or crashed
-                log(f"[-] {session.who} disconnected")
+                logger.info(f"[DISCONNECT] {session.who} disconnected")
                 break
 
             command, args = protocol.parse_msg(msg)
 
             if command == "LOGOUT":  # allowed at any time
                 session.send("OK", "Bye")
-                log(f"[-] {session.who} logged out")
+                logger.info(f"[LOGOUT] {session.who} logged out")
                 break
 
             if command == "LOGIN":
@@ -337,17 +357,17 @@ def handle_client(conn, addr):
 
             handler = COMMANDS.get(command)
             if handler is None:
-                log(f"[!] {session.who} sent unknown command: {msg!r}")
+                logger.warning(f"[PROTOCOL] {session.who} sent unknown command: {msg!r}")
                 session.send("ERROR", f"Unknown command: {command or '(empty)'}")
                 continue
 
             handler(session, args)
 
     except OSError as e:  # includes ConnectionResetError / BrokenPipeError / ConnectionError
-        log(f"[!] Connection error with {session.who}: {e}")
+        logger.warning(f"[CONNECTION] error with {session.who}: {e}")
     except Exception:
         # A bug must never kill the whole server: log it and drop only this client
-        log(f"[!] Unexpected error with {session.who}:\n{traceback.format_exc()}")
+        logger.error(f"Unexpected error with {session.who}:\n{traceback.format_exc()}")
     finally:
         unregister_user(session.username, conn)
         session.reader.close()
@@ -357,6 +377,7 @@ def handle_client(conn, addr):
 # ---------------- Server main loop ----------------
 def start_server():
     """Create the listening socket and start a thread for every new client."""
+    setup_logging()
     os.makedirs(config.SERVER_FILES_DIR, exist_ok=True)  # make sure the folder exists
 
     server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -364,10 +385,10 @@ def start_server():
     server_socket.bind((config.HOST, config.PORT))
     server_socket.listen()
 
-    log(f"Server listening on {get_local_ip()}:{config.PORT}")
-    log(f"Sharing files from: {config.SERVER_FILES_DIR}")
+    logger.info(f"[STARTUP] Server listening on {get_local_ip()}:{config.PORT}")
+    logger.info(f"Sharing files from: {config.SERVER_FILES_DIR}")
     if config.SIMULATE_CORRUPTION:
-        log("WARNING: SIMULATE_CORRUPTION is ON (testing mode)")
+        logger.warning("SIMULATE_CORRUPTION is ON (testing mode)")
     print("Press Ctrl+C to stop.\n")
 
     try:
@@ -375,7 +396,7 @@ def start_server():
             conn, addr = server_socket.accept()
             threading.Thread(target=handle_client, args=(conn, addr), daemon=True).start()
     except KeyboardInterrupt:
-        log("Server stopped by user.")
+        logger.info("[SHUTDOWN] Server stopped by user.")
     finally:
         server_socket.close()
 

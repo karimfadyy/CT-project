@@ -21,9 +21,16 @@ ENCODING = "utf-8"       # used to encode/decode text messages
 DELIMITER = "|"          # separates command and arguments: COMMAND|ARG1|ARG2
 MAX_LINE = 4096          # max length of one text message (protects against huge lines)
 
-# ---------------- File transfer settings (used from Phase 4) ----------------
+# ---------------- File transfer settings ----------------
 CHUNK_SIZE = 4096        # bytes sent/received per chunk
 HASH_CHUNK_SIZE = 65536  # bytes read per step when computing SHA-256
+MAX_FILE_SIZE = 500 * 1024 * 1024  # largest upload the server accepts (500 MB)
+
+# DEMO / TESTING ONLY: when True, the SENDING side flips one byte of the file
+# while sending (after the SHA-256 was already calculated), so the receiver
+# MUST report an integrity error. Use it to prove that hash checking works.
+# Turn it on with:  Windows: set SIMULATE_CORRUPTION=1   Linux/Mac: export SIMULATE_CORRUPTION=1
+SIMULATE_CORRUPTION = os.environ.get("SIMULATE_CORRUPTION") == "1"
 
 # ---------------- Folders / files ----------------
 # Paths are built relative to this file so the project works on any machine.
